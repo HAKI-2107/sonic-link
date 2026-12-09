@@ -1,5 +1,9 @@
 # sonic-link
 
+[![Live App](https://shields.io?style=for-the-badge&logo=streamlit&logoColor=white)](https://sonic-link.streamlit.app/)
+
+**Live Web Transceiver:** [https://sonic-link.streamlit.app/](https://sonic-link.streamlit.app/)
+
 [![Live App](https://shields.io)](https://streamlit.app)
 
 **Live Web Transceiver:** [https://streamlit.app](https://streamlit.app)
