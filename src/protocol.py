@@ -3,7 +3,7 @@ import zlib
 from reedsolo import RSCodec, ReedSolomonError
 
 MAGIC = b"\xAA\x55"
-ECC_SYMBOLS = 16
+ECC_SYMBOLS = 24  # Repairs up to 12 corrupted bytes per frame for long-range links
 rs = RSCodec(ECC_SYMBOLS)
 
 

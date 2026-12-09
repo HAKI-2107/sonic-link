@@ -1,18 +1,26 @@
 import numpy as np
-from scipy.signal import chirp, correlate
+from scipy.signal import butter, sosfilt, chirp, correlate
 
-FS = 44100
-SYMBOL_DUR = 0.025
+FS = 44100              # Sample rate (Hz)
+CHIRP_DUR = 0.40        # 400 ms sync chirp for long-distance lock
+SYMBOL_DUR = 0.100      # 100 ms per symbol -> +3 dB SNR & high echo immunity
 SAMPLES_PER_SYM = int(FS * SYMBOL_DUR)
-CHIRP_DUR = 0.15
-FREQS = [1800.0, 2200.0, 2600.0, 3000.0]
+FREQS = [900.0, 1350.0, 1800.0, 2250.0]  # Speaker/mic sweet-spot frequencies
+
+
+def bandpass_filter(audio: np.ndarray, lowcut: float = 750.0, highcut: float = 2500.0) -> np.ndarray:
+    """Strips low-frequency AC/fan rumble and high-frequency hiss before demodulation."""
+    sos = butter(4, [lowcut, highcut], btype="bandpass", fs=FS, output="sos")
+    filtered = sosfilt(sos, audio).astype(np.float32)
+    peak = float(np.max(np.abs(filtered))) + 1e-9
+    return filtered / peak
 
 
 def generate_preamble() -> np.ndarray:
     t = np.linspace(0, CHIRP_DUR, int(FS * CHIRP_DUR), endpoint=False)
-    sync = chirp(t, f0=1200.0, f1=3600.0, t1=CHIRP_DUR, method="linear")
+    sync = chirp(t, f0=850.0, f1=2400.0, t1=CHIRP_DUR, method="linear")
     window = np.hanning(len(sync))
-    return (sync * window * 0.8).astype(np.float32)
+    return (sync * window * 0.95).astype(np.float32)
 
 
 def bytes_to_symbols(data: bytes) -> list[int]:
@@ -38,27 +46,28 @@ def symbols_to_bytes(symbols: list[int]) -> bytes:
     return bytes(out)
 
 
-def modulate(frame_bytes: bytes) -> np.ndarray:
+def modulate_fsk(frame_bytes: bytes) -> np.ndarray:
     preamble = generate_preamble()
-    guard = np.zeros(int(FS * 0.02), dtype=np.float32)
+    guard = np.zeros(int(FS * 0.06), dtype=np.float32)
     symbols = bytes_to_symbols(frame_bytes)
 
     t_sym = np.linspace(0, SYMBOL_DUR, SAMPLES_PER_SYM, endpoint=False)
-    envelope = np.sin(np.pi * np.arange(SAMPLES_PER_SYM) / SAMPLES_PER_SYM) ** 0.25
+    envelope = np.sin(np.pi * np.arange(SAMPLES_PER_SYM) / SAMPLES_PER_SYM) ** 0.2
 
     tones = [
-        (0.75 * np.sin(2 * np.pi * FREQS[s] * t_sym) * envelope).astype(np.float32)
+        (0.95 * np.sin(2 * np.pi * FREQS[s] * t_sym) * envelope).astype(np.float32)
         for s in symbols
     ]
     return np.concatenate([preamble, guard, *tones, guard])
 
 
-def demodulate(rx_audio: np.ndarray, max_bytes: int = 230) -> tuple[bytes, list[float]]:
+def demodulate_fsk(rx_audio: np.ndarray, max_bytes: int = 230) -> tuple[bytes, list[float]]:
+    clean_audio = bandpass_filter(rx_audio)
     preamble = generate_preamble()
-    corr = correlate(rx_audio, preamble, mode="valid")
+    corr = correlate(clean_audio, preamble, mode="valid")
     peak_idx = int(np.argmax(np.abs(corr)))
 
-    guard_samples = int(FS * 0.02)
+    guard_samples = int(FS * 0.06)
     data_start = peak_idx + len(preamble) + guard_samples
 
     max_symbols = max_bytes * 4
@@ -68,10 +77,13 @@ def demodulate(rx_audio: np.ndarray, max_bytes: int = 230) -> tuple[bytes, list[
     for i in range(max_symbols):
         start = data_start + i * SAMPLES_PER_SYM
         end = start + SAMPLES_PER_SYM
-        if end > len(rx_audio):
+        if end > len(clean_audio):
             break
 
-        chunk = rx_audio[start:end] * np.hanning(SAMPLES_PER_SYM)
+        # Sample middle 60% of symbol to completely reject multipath room echo
+        trim = int(SAMPLES_PER_SYM * 0.20)
+        chunk = clean_audio[start + trim : end - trim]
+        chunk = chunk * np.hanning(len(chunk))
         spectrum = np.abs(np.fft.rfft(chunk, n=FS))
         energies = [float(spectrum[int(f)]) for f in FREQS]
 
@@ -82,3 +94,11 @@ def demodulate(rx_audio: np.ndarray, max_bytes: int = 230) -> tuple[bytes, list[
         snr_estimates.append(10 * np.log10(energies[best_sym] / noise_floor))
 
     return symbols_to_bytes(rx_symbols), snr_estimates
+
+
+def modulate(frame_bytes: bytes, mode: str = "fsk") -> np.ndarray:
+    return modulate_fsk(frame_bytes)
+
+
+def demodulate(rx_audio: np.ndarray, max_bytes: int = 230, mode: str = "fsk") -> tuple[bytes, list[float]]:
+    return demodulate_fsk(rx_audio, max_bytes)
