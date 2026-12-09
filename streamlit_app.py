@@ -1,210 +1,176 @@
+import io
 import zlib
-import struct
+import numpy as np
 import streamlit as st
-import streamlit.components.v1 as components
+from scipy.io import wavfile
+from scipy.signal import butter, sosfilt
 
 try:
     from reedsolo import RSCodec
-    HAS_RS = True
-except ImportError:
-    HAS_RS = False
+    _RS = RSCodec(16)
+except Exception:
+    _RS = None
 
-st.set_page_config(page_title="sonic-link | Acoustic 4-FSK Modem", layout="wide")
-st.title("sonic-link — Acoustic 4-FSK / Reed-Solomon Transceiver")
-st.caption("Browser Web Audio API Acoustic Modem • 1200–2400 Hz 4-FSK • Framing & FEC Inspector")
+SAMPLE_RATE = 44100
 
-def build_frame(payload: bytes, nsym: int = 8) -> dict:
-    preamble = b"\xAA\xAA\x55\x2D\xD4"
-    length = struct.pack(">H", len(payload))
-    crc = struct.pack(">I", zlib.crc32(payload) & 0xFFFFFFFF)
-    body = length + payload + crc
-    if HAS_RS:
-        fec_body = bytes(RSCodec(nsym).encode(body))
-    else:
-        fec_body = body
-    frame = preamble + fec_body
-    return {
-        "frame_bytes": frame,
-        "hex": frame.hex(" ").upper(),
-        "total_bytes": len(frame),
-        "rs_enabled": HAS_RS,
-        "nsym": nsym if HAS_RS else 0
-    }
+MODES = {
+    "normal": {
+        "label": "Normal (Audible • 900 – 2250 Hz)",
+        "freqs": [900.0, 1350.0, 1800.0, 2250.0],
+        "chirp": (850.0, 2400.0),
+        "band": (750.0, 2500.0),
+        "symbol_sec": 0.040,
+    },
+    "ultrasonic": {
+        "label": "Ultrasonic (Silent • 18.0 – 19.65 kHz)",
+        "freqs": [18000.0, 18550.0, 19100.0, 19650.0],
+        "chirp": (17800.0, 19800.0),
+        "band": (17600.0, 20000.0),
+        "symbol_sec": 0.040,
+    },
+}
 
-tab_modem, tab_inspect = st.tabs(["Web Audio 4-FSK Transceiver", "Packet Framing & Reed-Solomon FEC Inspector"])
+def _lfm_chirp(f0: float, f1: float, duration: float = 0.30) -> np.ndarray:
+    t = np.linspace(0, duration, int(SAMPLE_RATE * duration), endpoint=False)
+    phase = 2 * np.pi * (f0 * t + ((f1 - f0) / (2 * duration)) * t ** 2)
+    return 0.85 * np.sin(phase)
 
-with tab_modem:
-    col_cfg1, col_cfg2, col_cfg3 = st.columns(3)
-    baud_rate = col_cfg1.selectbox("Symbol Rate (Baud)", [10, 20, 40, 50], index=1)
-    base_freq = col_cfg2.selectbox("Base Carrier Frequency (Hz)", [1200, 1600, 2000], index=0)
-    freq_step = col_cfg3.selectbox("4-FSK Tone Spacing (Hz)", [300, 400, 500], index=1)
+def encode_text_file(text: str, mode: str = "normal") -> tuple[bytes, int, float]:
+    cfg = MODES[mode]
+    compressed = zlib.compress(text.encode("utf-8"), level=9)
+    crc = zlib.crc32(compressed) & 0xFFFFFFFF
+    body = len(compressed).to_bytes(2, "big") + compressed + crc.to_bytes(4, "big")
 
-    f0, f1, f2, f3 = base_freq, base_freq + freq_step, base_freq + 2 * freq_step, base_freq + 3 * freq_step
-    st.info(
-        f"**Active 4-FSK Constellation:** `00` → **{f0} Hz**  |  `01` → **{f1} Hz**  |  `10` → **{f2} Hz**  |  `11` → **{f3} Hz**  "
-        f"({baud_rate} symbols/sec = **{baud_rate * 2} bps** raw acoustic throughput)"
-    )
+    if _RS is not None:
+        body = bytes(_RS.encode(body))
 
-    html_transceiver = f"""
-    <div style="font-family: ui-monospace, SFMono-Regular, Menlo, monospace; background: #0e1117; color: #e6edf3; padding: 18px; border-radius: 10px; border: 1px solid #30363d;">
-      <div style="display: grid; grid-template-columns: 1fr 1fr; gap: 18px;">
-        <div style="background: #161b22; padding: 14px; border-radius: 8px; border: 1px solid #21262d;">
-          <h4 style="margin-top: 0; color: #58a6ff;">TX — Acoustic 4-FSK Modulator (Speaker)</h4>
-          <textarea id="txInput" rows="3" style="width: 100%; background: #0d1117; color: #c9d1d9; border: 1px solid #30363d; border-radius: 6px; padding: 8px; font-family: inherit;">HELLO FROM SONIC-LINK 4-FSK</textarea>
-          <div style="margin-top: 10px; display: flex; gap: 10px; align-items: center;">
-            <button onclick="transmitFSK()" style="background: #238636; color: #fff; border: none; padding: 8px 16px; border-radius: 6px; cursor: pointer; font-weight: bold;">Transmit Acoustic Burst</button>
-            <span id="txStatus" style="font-size: 12px; color: #8b949e;">Idle</span>
-          </div>
-        </div>
+    frame = b"\xaa\x55" + len(body).to_bytes(2, "big") + body
+    bitstr = "".join(f"{b:08b}" for b in frame)
+    symbols = [int(bitstr[i : i + 2], 2) for i in range(0, len(bitstr), 2)]
 
-        <div style="background: #161b22; padding: 14px; border-radius: 8px; border: 1px solid #21262d;">
-          <h4 style="margin-top: 0; color: #3fb950;">RX — Live Microphone Goertzel / FFT Demodulator</h4>
-          <div style="display: flex; gap: 10px; align-items: center; margin-bottom: 10px;">
-            <button onclick="startRx()" style="background: #1f6feb; color: #fff; border: none; padding: 8px 14px; border-radius: 6px; cursor: pointer; font-weight: bold;">Listen (Mic)</button>
-            <button onclick="stopRx()" style="background: #da3633; color: #fff; border: none; padding: 8px 14px; border-radius: 6px; cursor: pointer;">Stop</button>
-            <span id="rxStatus" style="font-size: 12px; color: #8b949e;">Receiver stopped</span>
-          </div>
-          <div id="rxOutput" style="min-height: 54px; background: #0d1117; border: 1px solid #30363d; border-radius: 6px; padding: 8px; color: #7ee787; word-break: break-all;"></div>
-        </div>
-      </div>
-      <canvas id="specCanvas" width="900" height="110" style="width: 100%; height: 110px; margin-top: 14px; background: #0d1117; border-radius: 6px; border: 1px solid #21262d;"></canvas>
-    </div>
+    sym_len = int(SAMPLE_RATE * cfg["symbol_sec"])
+    t = np.linspace(0, cfg["symbol_sec"], sym_len, endpoint=False)
+    fade = min(30, sym_len // 5)
+    window = np.ones(sym_len)
+    window[:fade] = np.linspace(0, 1, fade)
+    window[-fade:] = np.linspace(1, 0, fade)
 
-    <script>
-      const FREQS = [{f0}, {f1}, {f2}, {f3}];
-      const BAUD = {baud_rate};
-      const SYM_DUR = 1.0 / BAUD;
-      let rxStream = null, rxCtx = null, rxTimer = null, animId = null;
+    tones = [
+        np.zeros(int(SAMPLE_RATE * 0.15)),
+        _lfm_chirp(*cfg["chirp"], 0.30),
+        np.zeros(int(SAMPLE_RATE * 0.05)),
+    ]
+    for s in symbols:
+        tones.append(0.85 * np.sin(2 * np.pi * cfg["freqs"][s] * t) * window)
+    tones.append(np.zeros(int(SAMPLE_RATE * 0.15)))
 
-      function encodeFrameBytes(str) {{
-        const enc = new TextEncoder().encode(str);
-        const frame = new Uint8Array(4 + enc.length);
-        frame[0] = 0xAA; // Preamble sync
-        frame[1] = 0x55; // Start delimiter
-        frame[2] = enc.length;
-        frame.set(enc, 3);
-        let xor = 0;
-        for (let b of enc) xor ^= b;
-        frame[3 + enc.length] = xor;
-        return frame;
-      }}
+    sig = np.concatenate(tones)
+    buf = io.BytesIO()
+    wavfile.write(buf, SAMPLE_RATE, np.int16(sig * 32767))
+    return buf.getvalue(), len(compressed), round(len(sig) / SAMPLE_RATE, 1)
 
-      function bytesToDibits(bytes) {{
-        const dibits = [];
-        for (let b of bytes) {{
-          dibits.push((b >> 6) & 3, (b >> 4) & 3, (b >> 2) & 3, b & 3);
-        }}
-        return dibits;
-      }}
+def _decode_mode(samples: np.ndarray, fs: int, cfg: dict) -> dict | None:
+    if fs != SAMPLE_RATE:
+        return None
+    sos = butter(4, [cfg["band"][0], min(cfg["band"][1], fs * 0.48)], btype="bandpass", fs=fs, output="sos")
+    filtered = sosfilt(sos, samples)
 
-      function transmitFSK() {{
-        const msg = document.getElementById("txInput").value || "";
-        if (!msg) return;
-        const AudioCtx = window.AudioContext || window.webkitAudioContext;
-        const ctx = new AudioCtx();
-        const frame = encodeFrameBytes(msg);
-        const dibits = bytesToDibits(frame);
+    chirp_ref = _lfm_chirp(*cfg["chirp"], 0.30)
+    corr = np.abs(np.correlate(filtered, chirp_ref, mode="valid"))
+    peak_idx = int(np.argmax(corr))
+    if corr[peak_idx] < np.mean(corr) * 6.0:
+        return None
 
-        const osc = ctx.createOscillator();
-        const gain = ctx.createGain();
-        osc.type = "sine";
-        gain.gain.setValueAtTime(0.001, ctx.currentTime);
-        gain.gain.exponentialRampToValueAtTime(0.75, ctx.currentTime + 0.02);
+    cursor = peak_idx + len(chirp_ref) + int(fs * 0.05)
+    sym_len = int(fs * cfg["symbol_sec"])
+    trim = int(sym_len * 0.20)
 
-        let t = ctx.currentTime + 0.03;
-        for (let d of dibits) {{
-          osc.frequency.setValueAtTime(FREQS[d], t);
-          t += SYM_DUR;
-        }}
-        gain.gain.setValueAtTime(0.75, t);
-        gain.gain.exponentialRampToValueAtTime(0.0001, t + 0.03);
+    bits = []
+    while cursor + sym_len <= len(filtered):
+        seg = filtered[cursor + trim : cursor + sym_len - trim]
+        if np.sqrt(np.mean(seg ** 2)) < 0.008:
+            break
+        energies = [np.abs(np.sum(seg * np.exp(-2j * np.pi * f * np.arange(len(seg)) / fs))) for f in cfg["freqs"]]
+        bits.append(f"{int(np.argmax(energies)):02b}")
+        cursor += sym_len
 
-        osc.connect(gain);
-        gain.connect(ctx.destination);
-        osc.start();
-        osc.stop(t + 0.04);
+    bitstr = "".join(bits)
+    raw = bytearray(int(bitstr[i : i + 8], 2) for i in range(0, (len(bitstr) // 8) * 8, 8))
+    if len(raw) < 6 or raw[0:2] != b"\xaa\x55":
+        return None
 
-        document.getElementById("txStatus").innerText = `Transmitting ${{frame.length}}B (${{dibits.length}} symbols, ${{(dibits.length * SYM_DUR).toFixed(2)}}s)...`;
-        osc.onended = () => {{
-          document.getElementById("txStatus").innerText = "Burst complete";
-          ctx.close();
-        }};
-      }}
+    body_len = int.from_bytes(raw[2:4], "big")
+    if len(raw) < 4 + body_len:
+        return {"status": "error", "error": "Audio cut off early before the full file finished playing."}
 
-      async function startRx() {{
-        if (rxCtx) return;
-        const AudioCtx = window.AudioContext || window.webkitAudioContext;
-        rxCtx = new AudioCtx();
-        rxStream = await navigator.mediaDevices.getUserMedia({{ audio: {{ echoCancellation: false, noiseSuppression: false, autoGainControl: false }} }});
-        const src = rxCtx.createMediaStreamSource(rxStream);
-        const analyser = rxCtx.createAnalyser();
-        analyser.fftSize = 2048;
-        src.connect(analyser);
+    body = bytes(raw[4 : 4 + body_len])
+    if _RS is not None:
+        try:
+            body = bytes(_RS.decode(body)[0])
+        except Exception:
+            return {"status": "error", "error": "Too much background noise to repair packet. Move devices closer."}
 
-        const bins = new Float32Array(analyser.frequencyBinCount);
-        const binHz = rxCtx.sampleRate / analyser.fftSize;
-        const canvas = document.getElementById("specCanvas");
-        const c2d = canvas.getContext("2d");
+    comp_len = int.from_bytes(body[0:2], "big")
+    compressed = body[2 : 2 + comp_len]
+    rx_crc = int.from_bytes(body[2 + comp_len : 2 + comp_len + 4], "big")
 
-        function draw() {{
-          analyser.getFloatFrequencyData(bins);
-          c2d.fillStyle = "#0d1117";
-          c2d.fillRect(0, 0, canvas.width, canvas.height);
-          const maxBin = Math.min(bins.length, Math.ceil(3200 / binHz));
-          const barW = canvas.width / maxBin;
-          for (let i = 0; i < maxBin; i++) {{
-            const h = Math.max(2, (bins[i] + 120) * 1.1);
-            c2d.fillStyle = "#388bfd";
-            c2d.fillRect(i * barW, canvas.height - h, Math.max(1, barW - 1), h);
-          }}
-          animId = requestAnimationFrame(draw);
-        }}
-        draw();
+    if (zlib.crc32(compressed) & 0xFFFFFFFF) != rx_crc:
+        return {"status": "error", "error": "File checksum failed due to noise. Try again closer to the speaker."}
 
-        let dibitBuf = [];
-        document.getElementById("rxStatus").innerText = "Listening on microphone...";
-        rxTimer = setInterval(() => {{
-          analyser.getFloatFrequencyData(bins);
-          let bestIdx = 0, bestDb = -999;
-          for (let i = 0; i < 4; i++) {{
-            const b = Math.round(FREQS[i] / binHz);
-            const power = Math.max(bins[b - 1] || -999, bins[b] || -999, bins[b + 1] || -999);
-            if (power > bestDb) {{ bestDb = power; bestIdx = i; }}
-          }}
-          if (bestDb > -68) {{
-            dibitBuf.push(bestIdx);
-            if (dibitBuf.length >= 4) {{
-              const byteVal = (dibitBuf[0] << 6) | (dibitBuf[1] << 4) | (dibitBuf[2] << 2) | dibitBuf[3];
-              dibitBuf = [];
-              if (byteVal >= 32 && byteVal <= 126) {{
-                document.getElementById("rxOutput").innerText += String.fromCharCode(byteVal);
-              }}
-            }}
-          }}
-        }}, Math.round(SYM_DUR * 1000));
-      }}
+    text = zlib.decompress(compressed).decode("utf-8")
+    return {"status": "success", "text": text, "mode": cfg["label"]}
 
-      function stopRx() {{
-        if (rxTimer) clearInterval(rxTimer);
-        if (animId) cancelAnimationFrame(animId);
-        if (rxStream) rxStream.getTracks().forEach(t => t.stop());
-        if (rxCtx) rxCtx.close();
-        rxTimer = null; rxStream = null; rxCtx = null;
-        document.getElementById("rxStatus").innerText = "Receiver stopped";
-      }}
-    </script>
-    """
-    components.html(html_transceiver, height=340)
+def decode_audio(wav_bytes: bytes) -> dict:
+    fs, data = wavfile.read(io.BytesIO(wav_bytes))
+    if data.ndim > 1:
+        data = data[:, 0]
+    samples = data.astype(np.float32) / 32768.0
 
-with tab_inspect:
-    st.subheader("Frame Encoder & Reed-Solomon Error Correction Preview")
-    msg_in = st.text_input("Payload Text", value="SOS: Node-04 telemetry online")
-    nsym_val = st.slider("Reed-Solomon Parity Symbols (ECC Bytes)", min_value=2, max_value=16, value=8, step=2)
+    for mk in ["normal", "ultrasonic"]:
+        res = _decode_mode(samples, fs, MODES[mk])
+        if res is not None:
+            return res
+    return {"status": "error", "error": "No sonic-link sound detected (checked Normal and Ultrasonic)."}
 
-    pkt = build_frame(msg_in.encode("utf-8"), nsym=nsym_val)
-    m1, m2, m3 = st.columns(3)
-    m1.metric("Encoded Frame Size", f"{pkt['total_bytes']} bytes")
-    m2.metric("Reed-Solomon FEC", f"RS(n, k) +{pkt['nsym']} parity" if pkt["rs_enabled"] else "CRC-32 Only (install reedsolo)")
-    m3.metric("Max Correctable Byte Errors", f"{pkt['nsym'] // 2} bytes")
+st.set_page_config(page_title="sonic-link", page_icon="🔊", layout="centered")
+st.title("🔊 sonic-link")
+st.caption("Send whole text files over Normal or Ultrasonic sound.")
 
-    st.code(pkt["hex"], language="text")
+tab_send, tab_recv = st.tabs(["📡 Send", "🎙️ Receive"])
+
+with tab_send:
+    mode = st.radio("Mode", ["normal", "ultrasonic"], format_func=lambda k: MODES[k]["label"], horizontal=True)
+    txt_file = st.file_uploader("Upload a .txt file", type=["txt"])
+    typed = st.text_area("Or type / paste text:", height=140)
+
+    content = ""
+    if txt_file is not None:
+        content = txt_file.read().decode("utf-8", errors="replace")
+        st.info(f"Loaded **{txt_file.name}** ({len(content):,} characters)")
+    elif typed.strip():
+        content = typed
+
+    if st.button("Send Over Sound", type="primary"):
+        if not content:
+            st.warning("Upload a .txt file or type some text first.")
+        else:
+            wav_bytes, comp_size, secs = encode_text_file(content, mode=mode)
+            st.success(f"Ready! Compressed to {comp_size} bytes • Duration: {secs}s")
+            st.audio(wav_bytes, format="audio/wav", autoplay=True)
+            st.download_button("Download Audio (.wav)", data=wav_bytes, file_name=f"soniclink_{mode}.wav", mime="audio/wav")
+
+with tab_recv:
+    mic = st.audio_input("Record incoming sound")
+    wav_up = st.file_uploader("Or upload .wav audio", type=["wav"])
+
+    src = mic if mic is not None else wav_up
+    if src is not None:
+        with st.spinner("Decoding file..."):
+            res = decode_audio(src.read())
+
+        if res["status"] == "success":
+            st.success(f"Received via {res['mode']}")
+            st.text_area("Received Text", value=res["text"], height=200)
+            st.download_button("Download File (.txt)", data=res["text"].encode("utf-8"), file_name="received.txt", mime="text/plain")
+        else:
+            st.error(res["error"])
