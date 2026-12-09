@@ -98,6 +98,20 @@ def modulate_packet(body: bytes, mode: str = "normal", speed: str = "balanced") 
     wavfile.write(buf, SAMPLE_RATE, np.int16(sig * 32767))
     return buf.getvalue(), round(len(sig) / SAMPLE_RATE, 1)
 
+def modulate_all_packets(packets: list[bytes], mode: str = "normal", speed: str = "balanced") -> tuple[bytes, float]:
+    """Concatenates all numbered packets into one continuous WAV stream with 0.45s inter-packet guard gaps."""
+    segments = []
+    gap = np.zeros(int(SAMPLE_RATE * 0.45), dtype=np.int16)
+    for pkt in packets:
+        wav_b, _ = modulate_packet(pkt, mode=mode, speed=speed)
+        _, pcm = wavfile.read(io.BytesIO(wav_b))
+        segments.append(pcm)
+        segments.append(gap)
+    full_pcm = np.concatenate(segments)
+    buf = io.BytesIO()
+    wavfile.write(buf, SAMPLE_RATE, full_pcm)
+    return buf.getvalue(), round(len(full_pcm) / SAMPLE_RATE, 1)
+
 def _resample_to_44100(samples: np.ndarray, fs: int) -> np.ndarray:
     if fs == SAMPLE_RATE:
         return samples
@@ -204,20 +218,39 @@ def _decode_mode(samples: np.ndarray, orig_fs: int, cfg: dict) -> dict | None:
             }
     return None
 
-def decode_audio(wav_bytes: bytes) -> tuple[dict, np.ndarray, int]:
+def decode_audio_multi(wav_bytes: bytes) -> tuple[list[dict], np.ndarray, int]:
+    """Scans a recording for one or multiple back-to-back sonic-link packets."""
     fs, data = wavfile.read(io.BytesIO(wav_bytes))
     if data.ndim > 1:
         data = data[:, 0]
     samples = data.astype(np.float32) / 32768.0
 
-    for mk in ["normal", "ultrasonic"]:
-        res = _decode_mode(samples, fs, MODES[mk])
-        if res is not None:
-            return res, samples, fs
+    results = []
+    # Slice window step (~4.5s) to catch multiple packets in a continuous stream
+    win_step = int(fs * 4.5)
+    seen_chunks = set()
+    offsets = list(range(0, max(1, len(samples) - int(fs * 1.5)), win_step)) or [0]
 
-    if fs < 40000:
-        return {"status": "error", "error": f"Mic recorded at {fs} Hz (too low for Ultrasonic). Switch to Normal mode.", "band": None}, samples, fs
-    return {"status": "error", "error": "No sonic-link packet detected in recording.", "band": None}, samples, fs
+    for off in offsets:
+        chunk_slice = samples[off : off + int(fs * 14.0)]
+        for mk in ["normal", "ultrasonic"]:
+            res = _decode_mode(chunk_slice, fs, MODES[mk])
+            if res is not None:
+                if res["status"] == "success":
+                    key = (res["file_id"], res["chunk_idx"])
+                    if key not in seen_chunks:
+                        seen_chunks.add(key)
+                        results.append(res)
+                elif not results:
+                    results.append(res)
+                break
+
+    if not results:
+        if fs < 40000:
+            results.append({"status": "error", "error": f"Mic recorded at {fs} Hz (too low for Ultrasonic). Switch to Normal mode.", "band": None})
+        else:
+            results.append({"status": "error", "error": "No sonic-link packet detected in recording.", "band": None})
+    return results, samples, fs
 
 # --- UI SETUP ---
 st.set_page_config(page_title="sonic-link", page_icon="🔊", layout="centered")
@@ -262,16 +295,29 @@ with tab_send:
                 step=1,
             )
 
-        if st.button(f"Broadcast Packet {pkt_num}/{total_pkts}", type="primary"):
-            wav_bytes, secs = modulate_packet(packets[pkt_num - 1], mode=mode, speed=speed)
-            st.success(f"Playing Packet **{pkt_num} of {total_pkts}** ({secs}s) • {MODES[mode]['label']}")
-            st.audio(wav_bytes, format="audio/wav", autoplay=True)
-            st.download_button(
-                label=f"Download Packet {pkt_num}/{total_pkts} (.wav)",
-                data=wav_bytes,
-                file_name=f"soniclink_pkt{pkt_num}of{total_pkts}_{mode}.wav",
-                mime="audio/wav",
-            )
+        b1, b2 = st.columns(2)
+        with b1:
+            if st.button(f"Broadcast Packet {pkt_num}/{total_pkts}", type="primary"):
+                wav_bytes, secs = modulate_packet(packets[pkt_num - 1], mode=mode, speed=speed)
+                st.success(f"Playing Packet **{pkt_num} of {total_pkts}** ({secs}s)")
+                st.audio(wav_bytes, format="audio/wav", autoplay=True)
+                st.download_button(
+                    label=f"Download Packet {pkt_num}/{total_pkts} (.wav)",
+                    data=wav_bytes,
+                    file_name=f"soniclink_pkt{pkt_num}of{total_pkts}_{mode}.wav",
+                    mime="audio/wav",
+                )
+        with b2:
+            if total_pkts > 1 and st.button(f"Broadcast All {total_pkts} Packets Continuously"):
+                wav_all, total_secs = modulate_all_packets(packets, mode=mode, speed=speed)
+                st.success(f"Playing all **{total_pkts} packets** continuously ({total_secs}s)")
+                st.audio(wav_all, format="audio/wav", autoplay=True)
+                st.download_button(
+                    label=f"Download Full Stream ({total_pkts} pkts .wav)",
+                    data=wav_all,
+                    file_name=f"soniclink_full_{total_pkts}pkts_{mode}.wav",
+                    mime="audio/wav",
+                )
 
 with tab_recv:
     col_hdr, col_clr = st.columns([3, 1])
@@ -287,24 +333,26 @@ with tab_recv:
 
     src = mic if mic is not None else wav_up
     if src is not None:
-        with st.spinner("Demodulating 4-FSK packet & generating waterfall spectrogram..."):
-            res, samples, fs = decode_audio(src.read())
+        with st.spinner("Demodulating 4-FSK packet(s) & generating waterfall spectrogram..."):
+            res_list, samples, fs = decode_audio_multi(src.read())
 
-        # Render live waterfall spectrogram for every received audio clip
-        fig = render_spectrogram(samples, fs, focus_band=res.get("band"))
+        first_band = next((r.get("band") for r in res_list if r.get("band")), None)
+        fig = render_spectrogram(samples, fs, focus_band=first_band)
         st.pyplot(fig)
         plt.close(fig)
 
-        if res["status"] == "success":
-            fid = res["file_id"]
-            if fid not in st.session_state.rx_buffers:
-                st.session_state.rx_buffers[fid] = {
-                    "total": res["total_chunks"],
-                    "filename": res["filename"],
-                    "chunks": {},
-                }
-            buf = st.session_state.rx_buffers[fid]
-            buf["chunks"][res["chunk_idx"]] = res["chunk_data"]
+        ok_res = [r for r in res_list if r["status"] == "success"]
+        if ok_res:
+            for r in ok_res:
+                fid = r["file_id"]
+                if fid not in st.session_state.rx_buffers:
+                    st.session_state.rx_buffers[fid] = {
+                        "total": r["total_chunks"],
+                        "filename": r["filename"],
+                        "chunks": {},
+                    }
+                st.session_state.rx_buffers[fid]["chunks"][r["chunk_idx"]] = r["chunk_data"]
+            res = ok_res[-1]
 
             got = len(buf["chunks"])
             tot = buf["total"]
@@ -334,4 +382,4 @@ with tab_recv:
                 except Exception:
                     st.error("Decompression error on reassembled stream. Clear buffer and retry.")
         else:
-            st.error(res["error"])
+            st.error(res_list[0]["error"])
