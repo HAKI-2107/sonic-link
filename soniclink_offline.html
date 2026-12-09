@@ -1,0 +1,371 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0, maximum-scale=1.0, user-scalable=no" />
+  <title>sonic-link Offline</title>
+  <style>
+    :root { --bg: #0d1117; --card: #161b22; --border: #30363d; --accent: #2f81f7; --green: #238636; --text: #e6edf3; --muted: #8b949e; }
+    * { box-sizing: border-box; font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif; }
+    body { margin: 0; background: var(--bg); color: var(--text); padding: 16px; max-width: 540px; margin-inline: auto; }
+    h1 { font-size: 1.5rem; margin: 0 0 4px; display: flex; align-items: center; gap: 8px; }
+    .badge { font-size: 0.72rem; background: #1f6feb33; color: #58a6ff; border: 1px solid #388bfd66; padding: 2px 8px; border-radius: 99px; }
+    .sub { color: var(--muted); font-size: 0.88rem; margin-bottom: 16px; }
+    .tabs { display: grid; grid-template-columns: 1fr 1fr; gap: 8px; margin-bottom: 16px; }
+    .tab { padding: 12px; background: var(--card); border: 1px solid var(--border); color: var(--muted); border-radius: 10px; font-weight: 600; cursor: pointer; text-align: center; }
+    .tab.active { background: #1f6feb22; border-color: var(--accent); color: #fff; }
+    .panel { display: none; background: var(--card); border: 1px solid var(--border); border-radius: 12px; padding: 16px; }
+    .panel.active { display: block; }
+    label { display: block; font-size: 0.85rem; color: var(--muted); margin: 12px 0 6px; }
+    .modes { display: grid; grid-template-columns: 1fr 1fr; gap: 8px; }
+    .mode-btn { padding: 10px; border-radius: 8px; border: 1px solid var(--border); background: var(--bg); color: var(--text); font-size: 0.85rem; cursor: pointer; text-align: center; }
+    .mode-btn.selected { border-color: var(--accent); background: #1f6feb33; font-weight: 600; }
+    input[type="file"], textarea { width: 100%; background: var(--bg); color: var(--text); border: 1px solid var(--border); border-radius: 8px; padding: 10px; font-size: 0.92rem; }
+    textarea { min-height: 120px; resize: vertical; }
+    .primary { width: 100%; margin-top: 14px; padding: 14px; border: none; border-radius: 10px; background: var(--accent); color: #fff; font-size: 1rem; font-weight: 600; cursor: pointer; }
+    .primary.listening { background: #da3633; }
+    .secondary { width: 100%; margin-top: 10px; padding: 12px; border: 1px solid var(--border); border-radius: 10px; background: var(--green); color: #fff; font-size: 0.95rem; font-weight: 600; cursor: pointer; display: none; }
+    .status { margin-top: 12px; padding: 10px 12px; border-radius: 8px; background: var(--bg); border: 1px solid var(--border); font-size: 0.85rem; color: #79c0ff; white-space: pre-wrap; }
+    canvas { width: 100%; height: 90px; background: #090c10; border-radius: 8px; border: 1px solid var(--border); margin-top: 12px; display: block; }
+  </style>
+</head>
+<body>
+  <h1>🔊 sonic-link <span class="badge">100% OFFLINE</span></h1>
+  <div class="sub">Zero-internet acoustic file transfer • Normal & Ultrasonic 4-FSK</div>
+
+  <div class="tabs">
+    <div class="tab active" id="tabTx" onclick="switchTab('tx')">📡 Send File</div>
+    <div class="tab" id="tabRx" onclick="switchTab('rx')">🎙️ Receive File</div>
+  </div>
+
+  <!-- TRANSMIT PANEL -->
+  <div class="panel active" id="panelTx">
+    <label>Sound Frequency Mode</label>
+    <div class="modes">
+      <div class="mode-btn selected" id="mNormal" onclick="setMode('normal')">Normal (Audible)<br><small>900 – 2250 Hz</small></div>
+      <div class="mode-btn" id="mUltra" onclick="setMode('ultrasonic')">Ultrasonic (Silent)<br><small>18.0 – 19.65 kHz</small></div>
+    </div>
+
+    <label>Upload .txt File</label>
+    <input type="file" id="fileInput" accept=".txt,text/plain" onchange="loadTxtFile(event)" />
+
+    <label>Or Type / Paste Text</label>
+    <textarea id="txText" placeholder="Enter text or load a .txt file above..."></textarea>
+
+    <button class="primary" id="btnSend" onclick="transmitNow()">Broadcast Over Speaker</button>
+    <div class="status" id="txStatus">Ready. Works completely offline in Airplane Mode.</div>
+  </div>
+
+  <!-- RECEIVE PANEL -->
+  <div class="panel" id="panelRx">
+    <div class="sub" style="margin-bottom:8px;">Tap Start Listening and play sound from the sender device nearby (auto-detects Normal & Ultrasonic).</div>
+    <button class="primary" id="btnListen" onclick="toggleListen()">Start Live Microphone Receiver</button>
+    <canvas id="scope" width="480" height="90"></canvas>
+    <div class="status" id="rxStatus">Microphone idle.</div>
+
+    <label>Received File Content</label>
+    <textarea id="rxText" readonly placeholder="Decoded text will appear here automatically..."></textarea>
+    <button class="secondary" id="btnSave" onclick="downloadReceived()">Download Received .txt File</button>
+  </div>
+
+<script>
+const MODES = {
+  normal:     { freqs: [900, 1350, 1800, 2250], sync0: 850,   sync1: 2400 },
+  ultrasonic: { freqs: [18000, 18550, 19100, 19650], sync0: 17800, sync1: 19800 }
+};
+const SYM_SEC = 0.042; // 42 ms per 2-bit symbol (~47 bps)
+let currentMode = 'normal';
+let loadedFilename = 'soniclink_received.txt';
+let audioCtx = null, mediaStream = null, processorNode = null, isListening = false;
+
+function switchTab(which) {
+  document.getElementById('tabTx').classList.toggle('active', which === 'tx');
+  document.getElementById('tabRx').classList.toggle('active', which === 'rx');
+  document.getElementById('panelTx').classList.toggle('active', which === 'tx');
+  document.getElementById('panelRx').classList.toggle('active', which === 'rx');
+}
+
+function setMode(m) {
+  currentMode = m;
+  document.getElementById('mNormal').classList.toggle('selected', m === 'normal');
+  document.getElementById('mUltra').classList.toggle('selected', m === 'ultrasonic');
+}
+
+function loadTxtFile(e) {
+  const file = e.target.files[0];
+  if (!file) return;
+  loadedFilename = file.name;
+  const reader = new FileReader();
+  reader.onload = ev => {
+    document.getElementById('txText').value = ev.target.result;
+    document.getElementById('txStatus').textContent = `Loaded "${file.name}" (${ev.target.result.length} chars).`;
+  };
+  reader.readAsText(file);
+}
+
+// CRC-32 table
+const CRC_TABLE = (() => {
+  const t = new Uint32Array(256);
+  for (let i = 0; i < 256; i++) {
+    let c = i;
+    for (let k = 0; k < 8; k++) c = (c & 1) ? (0xEDB88320 ^ (c >>> 1)) : (c >>> 1);
+    t[i] = c;
+  }
+  return t;
+})();
+function crc32(bytes) {
+  let c = 0xFFFFFFFF;
+  for (let i = 0; i < bytes.length; i++) c = CRC_TABLE[(c ^ bytes[i]) & 0xFF] ^ (c >>> 8);
+  return (c ^ 0xFFFFFFFF) >>> 0;
+}
+
+function buildFrame(text, filename) {
+  const enc = new TextEncoder();
+  const fnBytes = enc.encode(filename).slice(0, 40);
+  const payload = enc.encode(text);
+  const c = crc32(payload);
+  // Frame: [0xAA, 0x55, fnLen, ...fnBytes, lenHi, lenLo, ...payload, crc32(4B)]
+  const frame = new Uint8Array(2 + 1 + fnBytes.length + 2 + payload.length + 4);
+  let p = 0;
+  frame[p++] = 0xAA; frame[p++] = 0x55;
+  frame[p++] = fnBytes.length;
+  frame.set(fnBytes, p); p += fnBytes.length;
+  frame[p++] = (payload.length >> 8) & 0xFF;
+  frame[p++] = payload.length & 0xFF;
+  frame.set(payload, p); p += payload.length;
+  frame[p++] = (c >>> 24) & 0xFF; frame[p++] = (c >>> 16) & 0xFF;
+  frame[p++] = (c >>> 8) & 0xFF;  frame[p++] = c & 0xFF;
+  return frame;
+}
+
+async function transmitNow() {
+  const text = document.getElementById('txText').value;
+  if (!text.trim()) {
+    document.getElementById('txStatus').textContent = 'Please upload a .txt file or enter text first.';
+    return;
+  }
+  const cfg = MODES[currentMode];
+  const frame = buildFrame(text, loadedFilename);
+  const symbols = [];
+  for (let b of frame) {
+    symbols.push((b >> 6) & 3, (b >> 4) & 3, (b >> 2) & 3, b & 3);
+  }
+
+  const ctx = new (window.AudioContext || window.webkitAudioContext)();
+  const fs = ctx.sampleRate;
+  const chirpDur = 0.28, gapDur = 0.05;
+  const totalDur = 0.15 + chirpDur + gapDur + symbols.length * SYM_SEC + 0.15;
+  const buf = ctx.createBuffer(1, Math.ceil(fs * totalDur), fs);
+  const ch = buf.getChannelData(0);
+
+  let idx = Math.floor(fs * 0.15);
+  // LFM Sync Chirp
+  const chirpLen = Math.floor(fs * chirpDur);
+  for (let i = 0; i < chirpLen; i++) {
+    const t = i / fs;
+    const phase = 2 * Math.PI * (cfg.sync0 * t + ((cfg.sync1 - cfg.sync0) / (2 * chirpDur)) * t * t);
+    ch[idx++] = 0.85 * Math.sin(phase);
+  }
+  idx += Math.floor(fs * gapDur);
+
+  // 4-FSK Data Symbols
+  const symLen = Math.floor(fs * SYM_SEC);
+  const fade = Math.min(25, Math.floor(symLen / 5));
+  for (let s of symbols) {
+    const f = cfg.freqs[s];
+    for (let i = 0; i < symLen; i++) {
+      let env = 1.0;
+      if (i < fade) env = i / fade;
+      else if (i > symLen - fade) env = (symLen - i) / fade;
+      ch[idx++] = 0.85 * env * Math.sin(2 * Math.PI * f * (i / fs));
+    }
+  }
+
+  const src = ctx.createBufferSource();
+  src.buffer = buf;
+  src.connect(ctx.destination);
+  document.getElementById('txStatus').textContent = `Broadcasting ${frame.length} bytes (${totalDur.toFixed(1)}s) in ${currentMode.toUpperCase()} mode...`;
+  src.onended = () => {
+    document.getElementById('txStatus').textContent = `Broadcast complete (${totalDur.toFixed(1)}s).`;
+    ctx.close();
+  };
+  src.start();
+}
+
+// Goertzel energy helper
+function goertzel(samples, start, len, freq, fs) {
+  const k = Math.round((len * freq) / fs);
+  const w = (2 * Math.PI * k) / len;
+  const coeff = 2 * Math.cos(w);
+  let q1 = 0, q2 = 0;
+  for (let i = 0; i < len; i++) {
+    const q0 = coeff * q1 - q2 + samples[start + i];
+    q2 = q1; q1 = q0;
+  }
+  return q1 * q1 + q2 * q2 - q1 * q2 * coeff;
+}
+
+// Live Receiver Ring Buffer & State Machine
+let rxRing = new Float32Array(0);
+let rxState = 'SEARCH_SYNC', activeModeKey = null, syncFoundAt = 0, rxSymbols = [], expectedBytes = null;
+
+async function toggleListen() {
+  const btn = document.getElementById('btnListen');
+  if (isListening) {
+    isListening = false;
+    if (processorNode) processorNode.disconnect();
+    if (mediaStream) mediaStream.getTracks().forEach(t => t.stop());
+    if (audioCtx) audioCtx.close();
+    btn.textContent = 'Start Live Microphone Receiver';
+    btn.classList.remove('listening');
+    document.getElementById('rxStatus').textContent = 'Microphone stopped.';
+    return;
+  }
+
+  try {
+    // Disable browser noise suppression / echo cancellation so ultrasonic & FSK sine tones aren't filtered out!
+    mediaStream = await navigator.mediaDevices.getUserMedia({
+      audio: { echoCancellation: false, noiseSuppression: false, autoGainControl: false }
+    });
+    audioCtx = new (window.AudioContext || window.webkitAudioContext)();
+    const source = audioCtx.createMediaStreamSource(mediaStream);
+    processorNode = audioCtx.createScriptProcessor(4096, 1, 1);
+
+    rxRing = new Float32Array(0);
+    rxState = 'SEARCH_SYNC'; activeModeKey = null; rxSymbols = []; expectedBytes = null;
+    isListening = true;
+    btn.textContent = 'Stop Listening';
+    btn.classList.add('listening');
+    document.getElementById('rxStatus').textContent = `Listening live at ${audioCtx.sampleRate} Hz (Normal & Ultrasonic)...`;
+
+    processorNode.onaudioprocess = e => {
+      if (!isListening) return;
+      const chunk = e.inputBuffer.getChannelData(0);
+      drawScope(chunk);
+      const merged = new Float32Array(rxRing.length + chunk.length);
+      merged.set(rxRing); merged.set(chunk, rxRing.length);
+      rxRing = merged;
+      processRxBuffer(audioCtx.sampleRate);
+    };
+
+    source.connect(processorNode);
+    processorNode.connect(audioCtx.destination);
+  } catch (err) {
+    document.getElementById('rxStatus').textContent = 'Microphone permission denied or unavailable: ' + err.message;
+  }
+}
+
+function processRxBuffer(fs) {
+  const symLen = Math.floor(fs * SYM_SEC);
+  const trim = Math.floor(symLen * 0.20);
+
+  if (rxState === 'SEARCH_SYNC') {
+    const win = Math.floor(fs * 0.12);
+    if (rxRing.length < win * 2) return;
+
+    // Check high-end chirp energy in Normal (2100-2400 Hz) or Ultrasonic (19200-19800 Hz)
+    for (const mk of ['normal', 'ultrasonic']) {
+      const cfg = MODES[mk];
+      if (fs < cfg.sync1 * 2.05) continue;
+      const eLow = goertzel(rxRing, rxRing.length - win * 2, win, cfg.sync0 + 150, fs);
+      const eHigh = goertzel(rxRing, rxRing.length - win, win, cfg.sync1 - 150, fs);
+      if (eLow > 1.5 && eHigh > 1.5) {
+        activeModeKey = mk;
+        rxState = 'WAIT_DATA';
+        // Align to end of chirp + 50ms gap
+        rxRing = rxRing.slice(rxRing.length - Math.floor(fs * 0.02));
+        rxSymbols = [];
+        expectedBytes = null;
+        document.getElementById('rxStatus').textContent = `Signal locked (${mk.toUpperCase()})! Receiving packets...`;
+        return;
+      }
+    }
+    if (rxRing.length > fs * 1.5) rxRing = rxRing.slice(rxRing.length - win * 2);
+  }
+
+  if (rxState === 'WAIT_DATA') {
+    const cfg = MODES[activeModeKey];
+    while (rxRing.length >= symLen) {
+      const energies = cfg.freqs.map(f => goertzel(rxRing, trim, symLen - 2 * trim, f, fs));
+      let best = 0;
+      for (let i = 1; i < 4; i++) if (energies[i] > energies[best]) best = i;
+      rxSymbols.push(best);
+      rxRing = rxRing.slice(symLen);
+
+      if (rxSymbols.length % 4 === 0) {
+        const byteCount = rxSymbols.length / 4;
+        const bytes = new Uint8Array(byteCount);
+        for (let i = 0; i < byteCount; i++) {
+          bytes[i] = (rxSymbols[i*4] << 6) | (rxSymbols[i*4+1] << 4) | (rxSymbols[i*4+2] << 2) | rxSymbols[i*4+3];
+        }
+        if (byteCount === 2 && (bytes[0] !== 0xAA || bytes[1] !== 0x55)) {
+          rxState = 'SEARCH_SYNC';
+          document.getElementById('rxStatus').textContent = 'False trigger ignored. Still listening...';
+          return;
+        }
+        if (byteCount >= 5 && expectedBytes === null) {
+          const fnLen = bytes[2];
+          if (byteCount >= 5 + fnLen) {
+            const pLen = (bytes[3 + fnLen] << 8) | bytes[4 + fnLen];
+            expectedBytes = 5 + fnLen + pLen + 4;
+            document.getElementById('rxStatus').textContent = `Receiving ${expectedBytes} bytes (${activeModeKey.toUpperCase()})...`;
+          }
+        }
+        if (expectedBytes !== null && byteCount >= expectedBytes) {
+          finishDecode(bytes.slice(0, expectedBytes));
+          rxState = 'SEARCH_SYNC';
+          return;
+        }
+      }
+    }
+  }
+}
+
+function finishDecode(bytes) {
+  const fnLen = bytes[2];
+  const dec = new TextDecoder();
+  const fname = dec.decode(bytes.slice(3, 3 + fnLen)) || 'received.txt';
+  const pLen = (bytes[3 + fnLen] << 8) | bytes[4 + fnLen];
+  const payload = bytes.slice(5 + fnLen, 5 + fnLen + pLen);
+  const rxCrc = ((bytes[5 + fnLen + pLen] << 24) | (bytes[6 + fnLen + pLen] << 16) | (bytes[7 + fnLen + pLen] << 8) | bytes[8 + fnLen + pLen]) >>> 0;
+
+  if (crc32(payload) !== rxCrc) {
+    document.getElementById('rxStatus').textContent = 'Checksum mismatch due to room noise. Move closer and re-send.';
+    return;
+  }
+  const text = dec.decode(payload);
+  loadedFilename = fname;
+  document.getElementById('rxText').value = text;
+  const saveBtn = document.getElementById('btnSave');
+  saveBtn.style.display = 'block';
+  saveBtn.textContent = `Download ${fname}`;
+  document.getElementById('rxStatus').textContent = `Success! Received "${fname}" (${payload.length} bytes, CRC-32 verified).`;
+}
+
+function downloadReceived() {
+  const text = document.getElementById('rxText').value;
+  const blob = new Blob([text], { type: 'text/plain;charset=utf-8' });
+  const a = document.createElement('a');
+  a.href = URL.createObjectURL(blob);
+  a.download = loadedFilename;
+  a.click();
+}
+
+function drawScope(samples) {
+  const c = document.getElementById('scope');
+  const g = c.getContext('2d');
+  g.fillStyle = '#090c10';
+  g.fillRect(0, 0, c.width, c.height);
+  g.strokeStyle = '#388bfd';
+  g.lineWidth = 1.5;
+  g.beginPath();
+  const step = Math.max(1, Math.floor(samples.length / c.width));
+  for (let x = 0; x < c.width; x++) {
+    const y = (0.5 - samples[x * step] * 0.45) * c.height;
+    x === 0 ? g.moveTo(x, y) : g.lineTo(x, y);
+  }
+  g.stroke();
+}
+</script>
+</body>
+</html>
