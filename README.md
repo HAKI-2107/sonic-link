@@ -1,5 +1,9 @@
 # sonic-link
 
+[![Live App](https://shields.io)](https://streamlit.app)
+
+**Live Web Transceiver:** [https://streamlit.app](https://streamlit.app)
+
 > **Pure-software Long-Range Acoustic Air-Gap Modem & Mobile Web Transceiver.**  
 > Transmit framed, error-corrected data strictly across air using ordinary laptop speakers, microphones, and smartphone browsers—zero RF hardware, zero cables, zero Bluetooth/Wi-Fi data link required.
 
